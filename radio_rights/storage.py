@@ -173,10 +173,63 @@ CREATE TABLE IF NOT EXISTS order_license_slots (
     UNIQUE(order_id, license_id)
 );
 
+CREATE TABLE IF NOT EXISTS share_agreements (
+    id TEXT PRIMARY KEY,
+    show_id TEXT NOT NULL REFERENCES shows(id),
+    version_no INTEGER NOT NULL,
+    effective_from_ms INTEGER NOT NULL,
+    effective_to_ms INTEGER NOT NULL,
+    registered_at_ms INTEGER NOT NULL,
+    seq INTEGER NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    CHECK(effective_to_ms > effective_from_ms)
+);
+
+CREATE TABLE IF NOT EXISTS share_agreement_items (
+    agreement_id TEXT NOT NULL REFERENCES share_agreements(id) ON DELETE CASCADE,
+    license_id TEXT NOT NULL REFERENCES licenses(id),
+    basis_points INTEGER NOT NULL CHECK(basis_points >= 0),
+    PRIMARY KEY(agreement_id, license_id)
+);
+
+CREATE TABLE IF NOT EXISTS settlement_bills (
+    id TEXT PRIMARY KEY,
+    seq INTEGER NOT NULL,
+    cutoff_ms INTEGER NOT NULL UNIQUE,
+    created_at_ms INTEGER NOT NULL,
+    payload_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS settlement_bill_lines (
+    bill_id TEXT NOT NULL REFERENCES settlement_bills(id) ON DELETE CASCADE,
+    order_id TEXT NOT NULL,
+    team_id TEXT NOT NULL,
+    currency TEXT NOT NULL,
+    basis_points INTEGER NOT NULL,
+    entitlement_cents INTEGER NOT NULL,
+    booked_before_cents INTEGER NOT NULL,
+    delta_cents INTEGER NOT NULL,
+    PRIMARY KEY(bill_id, order_id, team_id)
+);
+
+CREATE TABLE IF NOT EXISTS settlement_bill_totals (
+    bill_id TEXT NOT NULL REFERENCES settlement_bills(id) ON DELETE CASCADE,
+    team_id TEXT NOT NULL,
+    currency TEXT NOT NULL,
+    period_delta_cents INTEGER NOT NULL,
+    carried_in_cents INTEGER NOT NULL,
+    net_cents INTEGER NOT NULL,
+    payable_cents INTEGER NOT NULL,
+    carried_out_cents INTEGER NOT NULL,
+    PRIMARY KEY(bill_id, team_id, currency)
+);
+
 CREATE INDEX IF NOT EXISTS idx_slots_license_state ON order_license_slots(license_id, state);
 CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status, committed_expires_at_ms);
 CREATE INDEX IF NOT EXISTS idx_segments_version ON version_segments(version_id, position);
 CREATE INDEX IF NOT EXISTS idx_items_segment ON version_segment_items(segment_id);
+CREATE INDEX IF NOT EXISTS idx_agreements_show ON share_agreements(show_id, registered_at_ms);
+CREATE INDEX IF NOT EXISTS idx_bill_lines_order ON settlement_bill_lines(order_id);
 """
 
 

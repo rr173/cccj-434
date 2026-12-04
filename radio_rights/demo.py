@@ -96,6 +96,21 @@ class DemoRunner:
     def iso_days(days: int) -> str:
         return (datetime.now(timezone.utc) + timedelta(days=days)).isoformat().replace("+00:00", "Z")
 
+    @staticmethod
+    def now_iso() -> str:
+        return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+    @staticmethod
+    def split_cents(net_cents: int, shares_bp: dict[str, int]) -> dict[str, int]:
+        """与服务端一致的整数分拆分（向下取整 + 最大余数 + 团队编号字典序）。"""
+        floors = {t: (net_cents * bp) // 10000 for t, bp in shares_bp.items()}
+        remainder = net_cents - sum(floors.values())
+        ranked = sorted(shares_bp, key=lambda t: (-((net_cents * shares_bp[t]) % 10000), t))
+        result = dict(floors)
+        for team in ranked[:remainder]:
+            result[team] += 1
+        return result
+
     def run(self) -> int:
         print("\n=== 0. 服务与目录 ===")
         self.wait_for_health()
@@ -299,6 +314,167 @@ class DemoRunner:
                   f"v={order['version_id']:<24} refund={order['refund']['status']:<9} "
                   f"remaining={order['refund']['remaining_days']}d amount={order['refund']['amount_cents']}")
 
+        print("\n=== 7. 销售分账：协议登记、按期关账付款清单、退款/补签结清差额 ===")
+        time.sleep(0.02)
+        cutoff1 = self.now_iso()
+        bill1 = self.ok("POST", "/api/settlements/close", {"cutoff": cutoff1},
+                        "无任何分账协议时首次关账")
+        self.check(bill1["seq"] == 1 and bill1["payment_list"] == [],
+                   "首期付款清单为空", bill1.get("payment_list"))
+        self.check(len(bill1.get("pending_orders", [])) >= 5,
+                   "缺适用协议的成交全部列为待结",
+                   [p["order_id"] for p in bill1.get("pending_orders", [])])
+
+        agr_ruling = self.ok("POST", "/api/shows/show-ruling-case/share-agreements", {
+            "id": "AGR-RULING-001",
+            "effective_from": self.iso_days(-2),
+            "effective_to": self.iso_days(180),
+            "note": "补签：生效区间回溯覆盖既有成交",
+            "items": [
+                {"license_id": "lic-ruling-cn", "basis_points": 3000},
+                {"license_id": "lic-ruling-repl-cn", "basis_points": 2500},
+            ],
+        }, "登记裁定样剧分账协议（补签）")
+        self.check(agr_ruling["total_basis_points"] == 5500
+                   and agr_ruling["unallocated_basis_points"] == 4500,
+                   "协议万分比合计 5500，未分出 4500 归制作团队", agr_ruling)
+
+        self.ok("POST", "/api/shows/show-night-corridor/share-agreements", {
+            "id": "AGR-NC-001",
+            "effective_from": self.iso_days(-40),
+            "effective_to": self.iso_days(400),
+            "items": [
+                {"license_id": "lic-nc-cn-core", "basis_points": 1200},
+                {"license_id": "lic-nc-cn-finale", "basis_points": 800},
+                {"license_id": "lic-nc-jp-all", "basis_points": 2000},
+                {"license_id": "lic-nc-echo-cn-r2", "basis_points": 1500},
+            ],
+        }, "登记夜廊回声分账协议")
+
+        too_much = self.expect_status(400, "POST",
+                                      "/api/shows/show-ruling-case/share-agreements", {
+                                          "effective_from": self.iso_days(-2),
+                                          "effective_to": self.iso_days(180),
+                                          "items": [
+                                              {"license_id": "lic-ruling-cn", "basis_points": 7000},
+                                              {"license_id": "lic-ruling-repl-cn", "basis_points": 4000},
+                                          ],
+                                      }, "万分比合计超过 10000 被拒绝")
+
+        self.ok("POST", "/api/orders", {
+            "id": "ORD-RULING-REPL-001", "show_id": "show-ruling-case",
+            "version_id": "ver-ruling-repl", "territory": "CN",
+            "buyer_name": "分账演示平台", "committed_expires_at": self.iso_days(45),
+            "price_cents": 6000, "currency": "CNY",
+        }, "创建直接成交于替录版的订单（成交许可=回声替录许可）")
+
+        time.sleep(0.02)
+        cutoff2 = self.now_iso()
+        bill2 = self.ok("POST", "/api/settlements/close", {"cutoff": cutoff2},
+                        "协议补齐后第二次关账")
+        self.check(bill2["seq"] == 2 and bill2["previous_bill"]["id"] == bill1["id"],
+                   "账单连续编号并引用上一张", bill2.get("previous_bill"))
+        self.check(bill2.get("pending_orders") == [], "补签后无待结订单")
+
+        sections = {o["order_id"]: o for o in bill2["orders"]}
+        repl = sections["ORD-RULING-REPL-001"]
+        self.check(repl["agreement"]["id"] == "AGR-RULING-001"
+                   and repl["agreement"]["version_no"] == 1,
+                   "账单注明协议版本", repl["agreement"])
+        self.check([lic["license_id"] for lic in repl["deal_licenses"]] == ["lic-ruling-repl-cn"],
+                   "注明成交许可（下单时刻实际用到）", repl["deal_licenses"])
+        repl_lines = {l["team_id"]: l for l in repl["lines"]}
+        self.check(repl_lines["team-echo"]["basis_points"] == 2500
+                   and repl_lines["team-echo"]["delta_cents"] == 1500,
+                   "回声实验室按 2500 万分比得 1500 分", repl_lines.get("team-echo"))
+        self.check(repl_lines["team-lantern"]["basis_points"] == 7500
+                   and repl_lines["team-lantern"]["delta_cents"] == 4500,
+                   "未分出比例归剧目制作团队（灯匣 7500 万分比）", repl_lines.get("team-lantern"))
+
+        switched = sections["ORD-RULING-SW-001"]
+        self.check([lic["license_id"] for lic in switched["deal_licenses"]] == ["lic-ruling-cn"],
+                   "换版订单仍按成交时的 lic-ruling-cn 分账（换版不重分）",
+                   switched["deal_licenses"])
+        switched_lines = {l["team_id"]: l for l in switched["lines"]}
+        self.check("team-echo" not in switched_lines
+                   and switched_lines["team-lantern"]["delta_cents"] == 6000,
+                   "换版订单全部归灯匣", switched_lines)
+
+        stop_state = self.ok("GET", "/api/orders/ORD-RULING-STOP-001", label="查询已退款订单")
+        stop_refund = stop_state["refund"]["amount_cents"]
+        stopped_section = sections["ORD-RULING-STOP-001"]
+        self.check(stopped_section["net_cents"] == 6000 - stop_refund
+                   and stopped_section["refunded_cents"] == stop_refund,
+                   "净额=订单金额−截止前已处理退款", stopped_section)
+        self.check(len(stopped_section["refunds"]) == 1
+                   and stopped_section["refunds"][0]["reference"] == "REF-DEMO-2026-12-001",
+                   "注明参与计算的退款记录", stopped_section["refunds"])
+
+        pay2 = {(p["team_id"], p["currency"]): p["amount_cents"] for p in bill2["payment_list"]}
+        self.check(pay2.get(("team-lantern", "CNY")) == 12800 + 6000 + (6000 - stop_refund) + 4500,
+                   "灯匣 CNY 应付汇总（含 CN 订单、裁定两单、替录单制作方份额）", pay2)
+        self.check(pay2.get(("team-echo", "CNY")) == 1500, "回声 CNY 应付", pay2)
+        self.check(pay2.get(("team-lantern", "HKD")) == 9800, "灯匣 HKD 应付（按币种分列）", pay2)
+        self.check(pay2.get(("team-lantern", "JPY")) == 15000, "灯匣 JPY 应付", pay2)
+
+        stopped_repl = self.ok("POST", "/api/orders/ORD-RULING-REPL-001/stop", {
+            "reason": "分账演示：停止并付出退款",
+        }, "停止替录订单（退款付出后结清差额）")
+        repl_refund = stopped_repl["refund"]["amount_cents"]
+        self.ok("POST", "/api/orders/ORD-RULING-REPL-001/refund/process", {
+            "reference": "REF-DEMO-REPL-001",
+        }, "登记退款已付出")
+        time.sleep(0.02)
+        bill3 = self.ok("POST", "/api/settlements/close", {"cutoff": self.now_iso()},
+                        "退款付出后第三次关账")
+        repl3 = {o["order_id"]: o for o in bill3["orders"]}["ORD-RULING-REPL-001"]
+        net3 = 6000 - repl_refund
+        exp3 = self.split_cents(net3, {"team-echo": 2500, "team-lantern": 7500})
+        lines3 = {l["team_id"]: l for l in repl3["lines"]}
+        self.check(lines3["team-echo"]["entitlement_cents"] == exp3["team-echo"]
+                   and lines3["team-echo"]["delta_cents"] == exp3["team-echo"] - 1500,
+                   "回声差额=新净额份额−此前累计已入账", lines3.get("team-echo"))
+        self.check(bill3["payment_list"] == [], "仅负差额时不列付款清单", bill3["payment_list"])
+        carry3 = {(c["team_id"], c["currency"]): c["amount_cents"] for c in bill3["carry_forward"]}
+        self.check(carry3.get(("team-echo", "CNY")) == exp3["team-echo"] - 1500
+                   and carry3.get(("team-lantern", "CNY")) == exp3["team-lantern"] - 4500,
+                   "负额结转至后续账单", carry3)
+
+        self.ok("POST", "/api/orders", {
+            "id": "ORD-RULING-REPL-002", "show_id": "show-ruling-case",
+            "version_id": "ver-ruling-repl", "territory": "CN",
+            "buyer_name": "分账演示平台二期", "committed_expires_at": self.iso_days(45),
+            "price_cents": 9000, "currency": "CNY",
+        }, "新成交产生正额（用于抵扣结转负额）")
+        time.sleep(0.02)
+        cutoff4 = self.now_iso()
+        bill4 = self.ok("POST", "/api/settlements/close", {"cutoff": cutoff4},
+                        "第四次关账：先抵扣此前未抵完的负额")
+        exp4 = self.split_cents(9000, {"team-echo": 2500, "team-lantern": 7500})
+        pay4 = {(p["team_id"], p["currency"]): p["amount_cents"] for p in bill4["payment_list"]}
+        self.check(pay4.get(("team-echo", "CNY")) == exp4["team-echo"] + carry3[("team-echo", "CNY")],
+                   "回声本期正额先抵扣结转负额再列付款清单", pay4)
+        self.check(pay4.get(("team-lantern", "CNY"))
+                   == exp4["team-lantern"] + carry3[("team-lantern", "CNY")],
+                   "灯匣同理抵扣", pay4)
+        self.check(bill4["carry_forward"] == [], "抵扣后无剩余负额", bill4["carry_forward"])
+
+        status, replay = self.call("POST", "/api/settlements/close", {"cutoff": cutoff4})
+        self.check(status == 200 and replay["id"] == bill4["id"],
+                   "原截止重送返回同一张账单（HTTP 200 幂等）", {"status": status, "id": replay.get("id")})
+        bills = self.ok("GET", "/api/settlements", label="查询全部账单")
+        self.check(len(bills.get("bills", [])) == 4, "重送/并发不产生重复账单",
+                   [b["id"] for b in bills.get("bills", [])])
+        self.expect_status(400, "POST", "/api/settlements/close",
+                           {"cutoff": self.iso_days(1)}, "截止晚于当前时间被拒绝")
+        c1 = datetime.fromisoformat(cutoff1.replace("Z", "+00:00"))
+        c2 = datetime.fromisoformat(cutoff2.replace("Z", "+00:00"))
+        stale_cutoff = (c1 + (c2 - c1) / 2).isoformat().replace("+00:00", "Z")
+        self.expect_status(409, "POST", "/api/settlements/close",
+                           {"cutoff": stale_cutoff}, "不晚于上一张账单的截止被拒绝")
+        bill2_frozen = self.ok("GET", f"/api/settlements/{bill2['id']}", label="原样查询历史账单")
+        self.check(bill2_frozen == bill2, "账单一经生成即可原样查询（内容冻结）")
+
         state_path = Path("/tmp/radio_rights_demo_state.json")
         state_path.write_text(json.dumps({
             "base_url": self.base_url, "passes": self.passes, "failures": self.failures,
@@ -364,6 +540,33 @@ class DemoRunner:
         status, orders = self.call("GET", "/api/orders")
         check(status == 200 and len(orders.get("orders", [])) >= 5,
               "订单列表重启后完整", {"count": len(orders.get("orders", []))})
+
+        status, bills = self.call("GET", "/api/settlements")
+        check(status == 200 and [b["id"] for b in bills.get("bills", [])]
+              == ["BILL-0001", "BILL-0002", "BILL-0003", "BILL-0004"],
+              "重启后历史账单可查且连续", bills)
+        status, bill2 = self.call("GET", "/api/settlements/BILL-0002")
+        check(status == 200 and bill2.get("seq") == 2
+              and any(p.get("team_id") == "team-echo" and p.get("amount_cents") == 1500
+                      for p in bill2.get("payment_list", [])),
+              "BILL-0002 付款清单重启后原样可查", bill2.get("payment_list"))
+        status, bill3 = self.call("GET", "/api/settlements/BILL-0003")
+        check(status == 200 and bill3.get("payment_list") == []
+              and len(bill3.get("carry_forward", [])) == 2,
+              "BILL-0003 负额结转原样可查", bill3.get("carry_forward"))
+        status, agreements = self.call("GET", "/api/shows/show-ruling-case/share-agreements")
+        check(status == 200 and len(agreements.get("agreements", [])) == 1,
+              "分账协议重启后可查", agreements)
+
+        time.sleep(0.02)
+        cutoff5 = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        status, bill5 = self.call("POST", "/api/settlements/close", {"cutoff": cutoff5})
+        check(status == 201 and bill5.get("seq") == 5
+              and bill5.get("previous_bill", {}).get("id") == "BILL-0004",
+              "重启后继续关账：BILL-0005 紧接上一张", bill5)
+        status, replay = self.call("POST", "/api/settlements/close", {"cutoff": cutoff5})
+        check(status == 200 and replay.get("id") == bill5.get("id"),
+              "重启后原截止重送仍返回同一张", {"status": status})
         print(f"\nRESTART VERIFY: {checks - failures}/{checks} checks passed")
         return 1 if failures else 0
 

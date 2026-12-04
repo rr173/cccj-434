@@ -72,7 +72,8 @@ class RadioHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"service": "radio-rights-backend", "ready": True,
                                       "docs": "See README.md and radio_rights/demo.py",
                                       "key_endpoints": ["/api/health", "/api/catalog",
-                                                        "/api/versions/preview", "/api/orders"]})
+                                                        "/api/versions/preview", "/api/orders",
+                                                        "/api/settlements"]})
             elif path == "/api/health":
                 self._send_json(200, self.service.health())
             elif path == "/api/catalog":
@@ -81,6 +82,9 @@ class RadioHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"teams": self.service.catalog()["teams"]})
             elif path == "/api/shows":
                 self._send_json(200, {"shows": self.service.list_shows()})
+            elif path.startswith("/api/shows/") and path.endswith("/share-agreements"):
+                show_id = path.split("/")[3]
+                self._send_json(200, {"agreements": self.service.list_share_agreements(show_id)})
             elif path.startswith("/api/shows/"):
                 show_id = path.split("/")[3]
                 shows = [s for s in self.service.list_shows() if s["id"] == show_id]
@@ -108,6 +112,14 @@ class RadioHandler(BaseHTTPRequestHandler):
             elif path.startswith("/api/orders/"):
                 order_id = path.split("/")[3]
                 self._send_json(200, self.service.get_order(order_id))
+            elif path.startswith("/api/share-agreements/"):
+                agreement_id = path.split("/")[3]
+                self._send_json(200, self.service.get_share_agreement(agreement_id))
+            elif path == "/api/settlements":
+                self._send_json(200, {"bills": self.service.list_settlement_bills()})
+            elif path.startswith("/api/settlements/"):
+                bill_id = path.split("/")[3]
+                self._send_json(200, self.service.get_settlement_bill(bill_id))
             else:
                 raise ApiError(404, "NOT_FOUND", f"unknown route {path}")
         except ApiError as exc:
@@ -138,6 +150,13 @@ class RadioHandler(BaseHTTPRequestHandler):
                 body["show_id"] = show_id
                 version = self.service.create_version(body)
                 self._send_json(201, version)
+            elif path.startswith("/api/shows/") and path.endswith("/share-agreements"):
+                show_id = path.split("/")[3]
+                agreement = self.service.register_share_agreement(show_id, body)
+                self._send_json(201, agreement)
+            elif path == "/api/settlements/close":
+                bill, created = self.service.close_settlement(body)
+                self._send_json(201 if created else 200, bill)
             elif path.startswith("/api/versions/") and path.endswith("/validate"):
                 version_id = path.split("/")[3]
                 territory = normalize_territory(body.get("territory"))

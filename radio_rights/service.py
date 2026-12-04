@@ -8,6 +8,7 @@ from typing import Any
 
 from .errors import ApiError, CapacityError, ConflictError, NotFoundError, RightsViolationError, ValidationError
 from .evaluation import evaluate_payload
+from . import settlement
 from .storage import connect
 from .util import (
     iso_from_ms,
@@ -712,6 +713,71 @@ class RadioService:
                 },
                 "affected_orders": affected,
             }
+        finally:
+            conn.close()
+
+    # ---------- revenue sharing & settlement bills ----------
+
+    def register_share_agreement(self, show_id: str, payload: dict[str, Any] | None) -> dict[str, Any]:
+        conn = self.conn()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                agreement = settlement.register_agreement(conn, show_id, payload or {})
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            return agreement
+        finally:
+            conn.close()
+
+    def list_share_agreements(self, show_id: str) -> list[dict[str, Any]]:
+        conn = self.conn()
+        try:
+            if conn.execute("SELECT 1 FROM shows WHERE id=?", (show_id,)).fetchone() is None:
+                raise NotFoundError("show", show_id)
+            return settlement.list_agreements(conn, show_id)
+        finally:
+            conn.close()
+
+    def get_share_agreement(self, agreement_id: str) -> dict[str, Any]:
+        conn = self.conn()
+        try:
+            return settlement.get_agreement(conn, agreement_id)
+        finally:
+            conn.close()
+
+    def close_settlement(self, payload: dict[str, Any] | None) -> tuple[dict[str, Any], bool]:
+        """关账出具付款清单；返回 (账单, 是否新生成)。同一截止重送返回同一张。"""
+        payload = payload or {}
+        cutoff = parse_time(payload.get("cutoff", payload.get("cutoff_at", payload.get("cutoff_ms"))))
+        if cutoff is None:
+            raise ValidationError("cutoff is required")
+        conn = self.conn()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                bill, created = settlement.close_bill(conn, int(cutoff))
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            return bill, created
+        finally:
+            conn.close()
+
+    def list_settlement_bills(self) -> list[dict[str, Any]]:
+        conn = self.conn()
+        try:
+            return settlement.list_bills(conn)
+        finally:
+            conn.close()
+
+    def get_settlement_bill(self, bill_id: str) -> dict[str, Any]:
+        conn = self.conn()
+        try:
+            return settlement.get_bill(conn, bill_id)
         finally:
             conn.close()
 

@@ -1,7 +1,9 @@
 # 广播剧联合销售网络收听权后端
 
 一个仅使用 Python 3.11 标准库 + SQLite 的本地 HTTP 后端，实现多区域上线订单、版本权利校验、
-必选场次覆盖、叠层出演检查、许可名额竞争、先售后换、撤销裁定、剩余天数退款和重启持久化查询。
+必选场次覆盖、叠层出演检查、许可名额竞争、先售后换、撤销裁定、剩余天数退款和重启持久化查询，
+并支持销售分账：按剧目登记分账协议、财务按期关账出具付款清单、退款付出或补签协议后结清差额
+（不接真实付款渠道）。
 
 ## 一键本地演示
 
@@ -14,10 +16,10 @@ cd /workspace
 
 1. 重置 `data/demo.db` 并写入固定演示数据；
 2. 在 `http://127.0.0.1:8000` 启动服务；
-3. 运行完整场景，包含 47 项断言；
+3. 运行完整场景，包含 89 项断言；
 4. 停止服务进程；
 5. 用同一个 SQLite 文件重启服务；
-6. 执行 26 项重启后订单、收听版本、退款和撤销状态校验。
+6. 执行 32 项重启后订单、收听版本、退款、撤销状态与历史账单校验。
 
 也可以手动启动：
 
@@ -32,7 +34,7 @@ python3 -m radio_rights.demo --base-url http://127.0.0.1:8000
 python3 -m radio_rights.demo --base-url http://127.0.0.1:8000 --verify-restart
 ```
 
-运行自动化测试（含 4 线程并发抢名额）：
+运行自动化测试（含 4 线程并发抢名额、8 线程并发同截止关账幂等、分账拆分/结转/重启续算）：
 
 ```bash
 python3 -m unittest discover -s tests -v
@@ -66,6 +68,10 @@ python3 -m unittest discover -s tests -v
    正式裁定立即撤销。一笔订单切换到合规登记替录版 `ver-ruling-repl`；
    另一笔订单明确停止，系统记录 44 个完整剩余天数、应退 `5866` 分，并可将退款置为
    `processed`。重启后所有状态仍可查询。
+7. **销售分账与关账**：无协议时首次关账全部成交列为待结；补签两份协议后第二次关账
+   出具分币种付款清单（换版订单仍按成交时许可分账）；替录订单退款付出后第三次关账
+   只列负差额并结转；新成交正额先抵扣结转负额再列付款清单；原截止重送返回同一张
+   账单，未来截止与不递增截止分别返回 400/409。重启后历史账单原样可查并继续关账。
 
 ## 核心领域模型
 
@@ -83,6 +89,11 @@ python3 -m unittest discover -s tests -v
 - `orders`：固定地域、固定承诺到期时间、价格、状态和退款字段。
 - `order_license_slots`：订单在每个许可上的当前名额；一个订单对同一许可只占一个名额。
 - `order_version_events`：创建、换版、停止、退款处理和许可撤销审计事件。
+- `share_agreements` / `share_agreement_items`：按剧目登记的分账协议（适用成交时刻区间、
+  各许可整数万分比、服务记录的登记时刻与受理序号、剧目内版本号）。
+- `settlement_bills`：冻结的关账账单（截止时刻唯一，全文 JSON 原样保存）。
+- `settlement_bill_lines` / `settlement_bill_totals`：账单按订单×团队的分账行和
+  按团队×币种的汇总/抵扣/结转记录，用于后续账单的累计已入账与负额结转计算。
 
 源时间范围是相对于录音时间轴的毫秒偏移；API 也接受 `"01:23.500"` 形式。
 许可生效/到期和订单承诺到期是绝对 ISO-8601 时刻。
@@ -141,6 +152,64 @@ refund_amount_cents = floor(price_cents * remaining_days / term_days)
 
 停止时退款状态为 `due`；`POST /api/orders/{id}/refund/process` 可登记打款，
 状态变为 `processed`。订单详情中的 `refund` 和 `events` 在重启后可查。
+
+## 销售分账与关账
+
+财务为剧目登记分账协议，并按截止时刻关账出具付款清单；不接真实付款渠道。
+
+### 分账协议
+
+- `POST /api/shows/{show_id}/share-agreements` 登记协议。`effective_from`/`effective_to`
+  指定适用的成交时刻区间（**含起点、不含终点**）；`items` 为各许可的整数万分比
+  （`basis_points`），合计至多 10000，未分出的比例归剧目制作团队。
+- 协议可**补签或更正**：重新登记即可，登记时刻由服务记录。对某笔订单，以成交时刻落在
+  适用区间、且关账截止前**最后登记**的协议为准；同一时刻登记的取**后受理**的协议。
+- `GET /api/shows/{show_id}/share-agreements`、`GET /api/share-agreements/{id}` 查询。
+
+```bash
+curl -sS -X POST http://127.0.0.1:8000/api/shows/show-ruling-case/share-agreements \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "id": "AGR-RULING-001",
+    "effective_from": "2026-01-01T00:00:00Z",
+    "effective_to": "2027-01-01T00:00:00Z",
+    "items": [
+      {"license_id": "lic-ruling-cn", "basis_points": 3000},
+      {"license_id": "lic-ruling-repl-cn", "basis_points": 2500}
+    ],
+    "note": "补签：生效区间回溯覆盖既有成交"
+  }'
+```
+
+### 分账口径
+
+- 分账只计**成交时实际用到的许可**（下单事务锁定的许可，按单计一次），归该许可的
+  权利团队；**换版或撤销许可不重分销售款**。
+- 先按团队合并比例，再按净额分到整数分：先向下取整，余分按小数余数从大到小分配，
+  余数相同按团队编号字典序。
+- 净额 = 订单金额 − 截止前已标记为 `processed` 的退款；应退未支付（`due`）的款暂不扣。
+- 缺适用协议的成交列为**待结**（`pending_orders`），协议补齐后纳入后续账单。
+
+### 关账与付款清单
+
+```bash
+# 关账：截止不得晚于当前时间，且须晚于上一张账单
+curl -sS -X POST http://127.0.0.1:8000/api/settlements/close \
+  -H 'Content-Type: application/json' \
+  -d '{"cutoff": "2026-12-04T12:00:00Z"}'
+# 新账单返回 201；同一截止重送返回 200 与同一张账单（幂等，并发关账不会重复出款）
+
+curl -sS http://127.0.0.1:8000/api/settlements            # 账单列表（含付款清单/结转摘要）
+curl -sS http://127.0.0.1:8000/api/settlements/BILL-0001  # 冻结账单原文
+```
+
+- 采用服务记录的成交、协议登记及退款处理时刻；**等于截止的事实留给后一期**
+  （严格小于截止才计入）。
+- 每张账单按订单列各团队**累计应得**与**此前累计已入账**的差额，注明协议版本、
+  成交许可和参与计算的退款记录；迟到的协议或退款只影响后续账单。
+- 按团队和币种汇总，**先抵扣此前未抵完的负额**，只对正净额列 `payment_list`，
+  其余负额进 `carry_forward` 结转。退款付出或补签协议后，差额在下一期自动结清。
+- 账单一经生成即冻结，可原样查询；重启后可查历史账单并继续结算（截止单调递增）。
 
 ## 主要 HTTP 接口
 
@@ -243,6 +312,17 @@ Body: {
 }
 ```
 
+### 分账与关账
+
+```text
+POST /api/shows/{show_id}/share-agreements   # 登记/补签/更正分账协议
+GET  /api/shows/{show_id}/share-agreements   # 剧目全部协议版本
+GET  /api/share-agreements/{agreement_id}    # 单份协议详情
+POST /api/settlements/close                  # 关账出付款清单（同截止幂等）
+GET  /api/settlements                        # 账单列表
+GET  /api/settlements/{bill_id}              # 冻结账单原文
+```
+
 ## 文件结构
 
 ```text
@@ -252,12 +332,14 @@ radio_rights/
   errors.py     # HTTP 领域错误
   storage.py    # SQLite schema、连接、PRAGMA
   evaluation.py # 片段/权利/叠层/必选区间解释性校验
-  service.py    # 订单、事务名额规划、换版、退款、撤销
+  service.py    # 订单、事务名额规划、换版、退款、撤销、分账服务封装
+  settlement.py # 分账协议、整数分拆分、关账账单与付款清单
   server.py     # stdlib ThreadingHTTPServer JSON API
   seed.py       # 多区域演示数据
   demo.py       # 端到端演示客户端与重启校验
 tests/
   test_service.py
+  test_settlement.py
 scripts/
   demo.sh       # 重置、演示、重启、校验
 run.sh          # 启动 API 服务
