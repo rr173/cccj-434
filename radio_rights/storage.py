@@ -224,12 +224,129 @@ CREATE TABLE IF NOT EXISTS settlement_bill_totals (
     PRIMARY KEY(bill_id, team_id, currency)
 );
 
+-- ---------- 跨平台独家发行交接（可恢复编排） ----------
+
+CREATE TABLE IF NOT EXISTS distribution_platforms (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    base_url TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at_ms INTEGER NOT NULL,
+    note TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS distribution_requests (
+    id TEXT PRIMARY KEY,
+    idempotency_hash TEXT NOT NULL,
+    show_id TEXT NOT NULL REFERENCES shows(id),
+    territory TEXT NOT NULL,
+    target_platform_id TEXT NOT NULL,
+    version_id TEXT NOT NULL REFERENCES versions(id),
+    play_deadline_ms INTEGER NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL CHECK(kind IN ('handover', 'first_launch')),
+    status TEXT NOT NULL CHECK(status IN ('in_progress', 'completed', 'cancelled', 'terminated')),
+    phase TEXT NOT NULL,
+    current_platform_id TEXT,
+    current_listing_key TEXT,
+    current_license_ids_json TEXT NOT NULL DEFAULT '[]',
+    compliance_report_json TEXT NOT NULL DEFAULT '{}',
+    adopted_licenses_json TEXT NOT NULL DEFAULT '[]',
+    last_recheck_json TEXT NOT NULL DEFAULT '{}',
+    cancel_reason TEXT NOT NULL DEFAULT '',
+    terminated_reason TEXT NOT NULL DEFAULT '',
+    termination_detail_json TEXT NOT NULL DEFAULT '{}',
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    finished_at_ms INTEGER
+);
+
+-- 同一剧目+地区同一时间只允许一项未结束的发行请求（部分唯一索引）。
+CREATE UNIQUE INDEX IF NOT EXISTS idx_dist_req_active_slot
+    ON distribution_requests(show_id, territory)
+    WHERE status = 'in_progress';
+
+CREATE TABLE IF NOT EXISTS distribution_rulings (
+    id TEXT PRIMARY KEY,
+    license_id TEXT NOT NULL REFERENCES licenses(id),
+    ruling_reference TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL CHECK(status IN ('active', 'resolved')),
+    created_at_ms INTEGER NOT NULL,
+    resolved_at_ms INTEGER,
+    summary_json TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE TABLE IF NOT EXISTS distribution_ruling_targets (
+    id TEXT PRIMARY KEY,
+    ruling_id TEXT NOT NULL REFERENCES distribution_rulings(id) ON DELETE CASCADE,
+    platform_id TEXT NOT NULL,
+    listing_key TEXT NOT NULL,
+    show_id TEXT NOT NULL,
+    territory TEXT NOT NULL,
+    version_id TEXT NOT NULL DEFAULT '',
+    license_ids_json TEXT NOT NULL DEFAULT '[]',
+    source_command_id TEXT NOT NULL DEFAULT '',
+    source_kind TEXT NOT NULL DEFAULT 'playable_listing',
+    target_state TEXT NOT NULL DEFAULT 'tracking',
+    delist_command_db_id TEXT,
+    detail_json TEXT NOT NULL DEFAULT '{}',
+    updated_at_ms INTEGER NOT NULL,
+    UNIQUE(ruling_id, platform_id, listing_key, source_command_id)
+);
+
+CREATE TABLE IF NOT EXISTS distribution_commands (
+    id TEXT PRIMARY KEY,
+    command_id TEXT UNIQUE NOT NULL,
+    request_id TEXT REFERENCES distribution_requests(id) ON DELETE CASCADE,
+    ruling_id TEXT REFERENCES distribution_rulings(id) ON DELETE CASCADE,
+    platform_id TEXT NOT NULL,
+    listing_key TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('list', 'delist')),
+    fence_seq INTEGER NOT NULL,
+    attempt_no INTEGER NOT NULL DEFAULT 1,
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    license_ids_json TEXT NOT NULL DEFAULT '[]',
+    state TEXT NOT NULL CHECK(state IN (
+        'planned', 'in_flight', 'awaiting_receipt', 'receipted',
+        'confirmed', 'rejected', 'superseded')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    receipt_json TEXT NOT NULL DEFAULT '{}',
+    receipt_status TEXT NOT NULL DEFAULT '',
+    stale_ignored INTEGER NOT NULL DEFAULT 0,
+    created_at_ms INTEGER NOT NULL,
+    dispatched_at_ms INTEGER,
+    receipt_at_ms INTEGER,
+    confirmed_at_ms INTEGER,
+    updated_at_ms INTEGER NOT NULL,
+    CHECK(request_id IS NOT NULL OR ruling_id IS NOT NULL)
+);
+
+CREATE TABLE IF NOT EXISTS distribution_events (
+    id TEXT PRIMARY KEY,
+    request_id TEXT REFERENCES distribution_requests(id) ON DELETE CASCADE,
+    ruling_id TEXT REFERENCES distribution_rulings(id) ON DELETE CASCADE,
+    at_ms INTEGER NOT NULL,
+    event_type TEXT NOT NULL,
+    message TEXT NOT NULL DEFAULT '',
+    detail_json TEXT NOT NULL DEFAULT '{}'
+);
+
 CREATE INDEX IF NOT EXISTS idx_slots_license_state ON order_license_slots(license_id, state);
 CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status, committed_expires_at_ms);
 CREATE INDEX IF NOT EXISTS idx_segments_version ON version_segments(version_id, position);
 CREATE INDEX IF NOT EXISTS idx_items_segment ON version_segment_items(segment_id);
 CREATE INDEX IF NOT EXISTS idx_agreements_show ON share_agreements(show_id, registered_at_ms);
 CREATE INDEX IF NOT EXISTS idx_bill_lines_order ON settlement_bill_lines(order_id);
+CREATE INDEX IF NOT EXISTS idx_dist_cmd_request ON distribution_commands(request_id);
+CREATE INDEX IF NOT EXISTS idx_dist_cmd_ruling ON distribution_commands(ruling_id);
+CREATE INDEX IF NOT EXISTS idx_dist_cmd_listing ON distribution_commands(platform_id, listing_key, fence_seq);
+CREATE INDEX IF NOT EXISTS idx_dist_cmd_state ON distribution_commands(state);
+CREATE INDEX IF NOT EXISTS idx_dist_req_slot ON distribution_requests(show_id, territory);
+CREATE INDEX IF NOT EXISTS idx_dist_ruling_targets ON distribution_ruling_targets(ruling_id);
+CREATE INDEX IF NOT EXISTS idx_dist_events_request ON distribution_events(request_id, at_ms);
+CREATE INDEX IF NOT EXISTS idx_dist_events_ruling ON distribution_events(ruling_id, at_ms);
 """
 
 

@@ -224,6 +224,9 @@ def _seed(conn: sqlite3.Connection, now: int) -> None:
 
     _seed_versions(conn, now)
 
+    from .distribution_seed import seed_distribution_catalog
+    seed_distribution_catalog(conn, now)
+
 
 def _seed_versions(conn: sqlite3.Connection, now: int) -> None:
     def version(vid: str, show: str, title: str, note: str):

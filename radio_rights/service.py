@@ -88,6 +88,15 @@ def normalize_version_payload(payload: dict[str, Any]) -> dict[str, Any]:
 class RadioService:
     def __init__(self, db_path: str | Path):
         self.db_path = str(db_path)
+        self._distribution = None
+
+    @property
+    def distribution(self):
+        """跨平台发行交接编排服务（懒加载，复用同一 SQLite 数据库）。"""
+        if self._distribution is None:
+            from .distribution import DistributionService
+            self._distribution = DistributionService(self.db_path)
+        return self._distribution
 
     def conn(self):
         return connect(self.db_path)

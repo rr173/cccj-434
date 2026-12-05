@@ -34,11 +34,19 @@ python3 -m radio_rights.demo --base-url http://127.0.0.1:8000
 python3 -m radio_rights.demo --base-url http://127.0.0.1:8000 --verify-restart
 ```
 
-运行自动化测试（含 4 线程并发抢名额、8 线程并发同截止关账幂等、分账拆分/结转/重启续算）：
+运行自动化测试（含 4 线程并发抢名额、8 线程并发同截止关账幂等、分账拆分/结转/
+重启续算，以及发行交接的进程内规则测试与真实 HTTP + 后端重启 E2E，共 44 项）：
 
 ```bash
 python3 -m unittest discover -s tests -v
+
+# 发行交接专项
+python3 -m unittest tests.test_distribution -v
+python3 -m unittest tests.test_distribution_http -v
 ```
+
+跨平台独家发行交接（可恢复换台/首次上线、模拟平台故障与裁定下架）的一键演示见
+下文「跨平台独家发行交接」一节，或直接运行 `./scripts/distribution_demo.sh`。
 
 ## 演示剧情与对应需求
 
@@ -232,6 +240,21 @@ GET  /api/versions
 GET  /api/versions/{version_id}
 GET  /api/orders
 GET  /api/orders/{order_id}
+
+# 跨平台独家发行交接（详见下文「跨平台独家发行交接」一节）
+GET  /api/distribution/platforms
+POST /api/distribution/platforms
+GET  /api/distribution/requests
+POST /api/distribution/requests            # 同一入口受理换台与首次上线（编号幂等）
+GET  /api/distribution/requests/{request_id}
+POST /api/distribution/requests/{request_id}/advance
+POST /api/distribution/requests/{request_id}/cancel
+POST /api/distribution/advance              # 推进全部未结束请求与未结案裁定
+POST /api/distribution/receipts              # 接收/重送合作方回执信封
+GET  /api/distribution/rulings
+POST /api/distribution/rulings
+GET  /api/distribution/rulings/{ruling_id}
+POST /api/distribution/rulings/{ruling_id}/advance
 ```
 
 订单详情包含：订单固定承诺、`current_version` 完整片段、`license_slots`、
@@ -323,6 +346,239 @@ GET  /api/settlements                        # 账单列表
 GET  /api/settlements/{bill_id}              # 冻结账单原文
 ```
 
+## 跨平台独家发行交接（可恢复编排 + 本地模拟平台）
+
+发行团队把一部广播剧在某地区的独家播放从一家合作平台换到另一家，或用同一入口
+安排首次上线。该子系统在现有权利后端之上新增一套**可恢复的交接编排**，并配套
+一个独立进程的**本地模拟合作平台**（不接真实合作方）。它与收听订单/名额体系
+完全解耦：发行交接不写 `order_license_slots`，不占用收听订单的许可名额。
+
+### 一键演示（含真实重启与 97 项断言）
+
+```bash
+cd /workspace
+./scripts/distribution_demo.sh
+# 默认 API=http://127.0.0.1:8100  模拟平台=http://127.0.0.1:8101
+# 可用 API_PORT / MOCK_PORT / DB 环境变量覆盖
+```
+
+脚本会：重置 `data/distribution.db` → 启动模拟平台（预置 6 个槽位的实际在播状态）
+→ 启动后端 → 运行 phase1（受理、编号幂等/复用拒绝、槽位互斥、同平台拒绝、
+注入“旧下架已执行但回执丢失”并写检查点）→ **杀掉后端进程并用同一 SQLite 重启**
+→ 运行 phase2：重启后经接口续跑、平台离线（指令未执行）→恢复重发、回执延迟与
+重送、平台独立提交可播、独家交接完成；随后演示立即停止裁定的多平台追踪与栅栏
+防护、目标许可失效的两种终止策略、普通撤销后迟到成功回执不得标成功。最终全部
+断言通过，并以**模拟平台自身维护的实际可播状态**核对结果。
+
+也可以手动起两个进程后跑单进程全流程：
+
+```bash
+python3 -m radio_rights.mock_platform --host 127.0.0.1 --port 8101 --seed-world &
+python3 -m radio_rights.server --host 127.0.0.1 --port 8100 --db data/distribution.db --reset &
+python3 -m radio_rights.distribution_demo --base-url http://127.0.0.1:8100 \
+    --mock-url http://127.0.0.1:8101 --phase all
+```
+
+自动化测试（确定性服务层 + 真实 HTTP/重启两层，共 21 项）：
+
+```bash
+python3 -m unittest tests.test_distribution -v       # 进程内模拟平台核心，覆盖全部规则与故障
+python3 -m unittest tests.test_distribution_http -v  # 真实双 HTTP 服务 + 后端重启 + 故障注入
+python3 -m unittest discover -s tests -v             # 全部 44 项（含原有订单/分账测试）
+```
+
+### 领域规则与状态机
+
+发行请求 `distribution_requests` 提交字段：`id`（请求编号，客户端指定）、
+`show_id`、`territory`、`target_platform_id`、`version_id`（剪辑版）、
+`play_deadline_at`（播放截止时刻，ISO-8601；也接受 `play_deadline_ms`）、
+可选 `reason`。
+
+1. **合规沿用同一套判定**：提交时用 `evaluation.evaluate_payload` 按
+   `territory + as_of=现在 + rights_deadline=播放截止` 检查地域、源范围、
+   署名、必选场次覆盖与许可期限；不通过返回 `422 RIGHTS_VIOLATION` 及分段报告。
+   每个分段每一层 item 实际选中的许可（`auto_license_id`，优先 item 的
+   `selected_license_id`）连同许可快照（地域、有效期、撤销状态、署名要求）
+   存入 `adopted_licenses`，并完整保存合规报告——**每一层实际采用的许可都可查**。
+2. **当前平台由合作方实际状态发现**：提交时读取所有已登记模拟平台的
+   `GET /mock/.../state`，统计 `(show_id, territory)` 上 `playable=true` 的槽位：
+   - 恰好一家且就是目标 → `409 TARGET_SAME_AS_CURRENT`（换台目标须与当前平台不同）；
+   - 多于一家 → `409 EXCLUSIVITY_VIOLATION`（同一剧目同一地区至多一家实际可播）；
+   - 一家旧平台且不同于目标 → `kind=handover`；没有在播 → `kind=first_launch`。
+3. **槽位互斥**：`distribution_requests` 上有部分唯一索引
+   `UNIQUE(show_id, territory) WHERE status='in_progress'`，配合
+   `BEGIN IMMEDIATE` 预检，保证同一剧目+地区同一时间只受理一项未结束请求；
+   并发提交只有一项成功（`ACTIVE_DISTRIBUTION_EXISTS`）。
+4. **编号幂等**：相同 `id` + 相同参数哈希重送返回原请求（HTTP 200，`created=false`）；
+   相同编号携带不同参数返回 `409 REQUEST_ID_REUSED`。
+5. **分阶段推进**（`POST .../advance` 或全局 `POST /api/distribution/advance`，
+   每次调用做一个收敛步骤；所有进度在 SQLite，重启后可继续）：
+
+   ```text
+   submitted
+     → 重新核实目标授权（每次推进都重跑合规判定）
+     → handover：交办旧平台 delist（先核实目标授权后才交办旧版下架）
+     → 等待「平台回执 executed + 平台独立提交的实际 playable=false」双确认
+     → 再次重新核实目标授权 → 交办目标平台 list（指令固化 adopted_licenses）
+     → 等待「回执 executed + 平台独立提交 playable=true」双确认
+     → 全槽位独家复核（目标在播、旧版不播、playable 恰为 1）
+     → completed
+   ```
+
+   中间停播是允许的：旧下架未确认前绝不会交办目标上架；目标未被观察到
+   `playable=true` 前绝不会 `completed`。播放截止已过则拒绝/终止
+   （`play_deadline_exceeded`），模拟平台对超过截止的 list 指令也会拒绝。
+
+### 指令、回执与栅栏（可恢复的关键）
+
+- 每条平台指令在 `distribution_commands` 有持久行，使用**确定性幂等 `command_id`**
+  （请求级 `CMD-{request_id}-{LIST|DELIST}-A{n}`；裁定级含平台+槽位指纹）。
+  发送前先落库为 `planned`；HTTP 结果不明（离线、连接断开、回执响应丢失）记为
+  `in_flight` 并保存 `last_error`；下次推进先 `GET .../commands/{command_id}`
+  轮询回执，查无此指令则用同一 `command_id` 幂等重发——模拟平台对重复
+  `command_id` 只返回原指令/原回执，不重复执行。
+- 每条指令带按 `(platform_id, listing_key)` 单调递增的 `fence_seq`；模拟平台侧
+  对 `fence < generation` 的迟到旧指令返回 `stale` 且不改状态；发行服务收到
+  旧 fence 回执时同样置 `superseded/stale_ignored` 并写
+  `stale_receipt_ignored` 事件。**迟到的旧指令/旧回执不能推翻已确认下架，
+  也不能把已取消目标标为成功**（取消/终止后的请求不再进入完成转移）。
+- 模拟平台的 `playable` 是**独立提交的合作方事实**：指令执行只写发布/下架记录，
+  可播状态由 `POST /mock/platforms/{pid}/listings/playable` 单独上报；服务的
+  确认必须同时看到回执与该实际状态。发行服务的数据库事务回滚只影响自己的表，
+  无法撤销模拟平台已经执行的操作（测试与演示都直接读取模拟平台状态佐证）。
+- `POST /api/distribution/receipts` 接收合作方回执信封（或直接转发 mock 回执
+  JSON），与轮询走同一套幂等应用/栅栏逻辑，可用于回执回调或人工重送。
+
+请求详情 `GET /api/distribution/requests/{id}` 包含：`adopted_licenses`
+（每层许可+快照）、完整 `compliance_report_summary` 与 `last_recheck`、
+`commands`（含状态/尝试次数/回执/错误）、`confirmations`（实际已确认的上下架
+事实）、`pending_verification`（仍待核实事项及下一步 needs）、`events` 审计流、
+`live_slot_state` 与 `exclusivity`（实时读取各平台实际状态）。
+
+### 普通撤销、许可失效终止与立即停止裁定
+
+- **普通撤销** `POST /api/distribution/requests/{id}/cancel`：请求置 `cancelled`
+  （终态，重复撤销 409）。**不要求撤下已在播版本**，也不新交办任何指令；
+  已发出的指令仍由全局/单请求推进继续轮询核对。若目标在取消后才被平台确认
+  可播，请求保持 `cancelled`，详情如实展示合作方真实状态，绝不产生
+  `handover_completed`。
+- **目标许可失效**（重新合规判定出现 `LICENSE_REVOKED`/`LICENSE_EXPIRED_*`
+  等）时请求置 `terminated`，`terminated_reason=target_license_invalid`，
+  并按是否已交办旧下架分别处理（`termination_detail.old_delist_ordered`）：
+  - 尚未交办旧下架：合规旧版可继续保留在播，不自动下架；
+  - 已交办旧下架：继续核对到确认不可播，**不自动恢复**旧版，也不交办目标。
+- **附立即停止裁定的撤销**仍走原有 `POST /api/licenses/{id}/revoke`
+  （`immediate_stop_ruling=true`、`ruling_reference`）；撤销事务提交后，发行
+  子系统自动建立 `distribution_rulings` 追踪案并首轮推进。也可对已撤销的
+  裁定许可调用 `POST /api/distribution/rulings` 建案、
+  `POST /api/distribution/rulings/{id}/advance` 推进。追踪案枚举两类目标：
+  1. 各模拟平台上 `playable=true` 且许可快照/指令 `license_ids` 包含该许可的
+     **在播版本**（可跨剧目区域、跨平台，如种子中 `lic-dr-old` 在 R-CN/R-HK
+     两个区域各有在播版）；
+  2. 我们已交办、引用该许可但仍无确定结论的 **list 上架指令**。
+
+  对每个目标交办更高栅栏的 delist 并核对到 `confirmed_down`，同时等来源上架
+  指令回执有结论；全部目标确认不可播后裁定案 `resolved`。此后若某交接请求的
+  目标版本仍满足合规（如改用未被裁定的登记替录许可 `lic-dr-new`），继续调用
+  advance 即可完成交接——演示场景 B 完整覆盖“旧版按裁定下架后，仍符合许可的
+  目标继续交接”。
+
+### 接口用法（curl 示例）
+
+先启动模拟平台（默认 8101，启动时自动播种演示世界）与后端（默认 8000；
+发行演示用 8100 + `data/distribution.db`）：
+
+```bash
+python3 -m radio_rights.mock_platform --host 127.0.0.1 --port 8101 --seed-world
+python3 -m radio_rights.server --host 127.0.0.1 --port 8100 --db data/distribution.db --reset
+```
+
+登记模拟平台端点（测试/演示也可由脚本自动登记）：
+
+```bash
+curl -sS -X POST http://127.0.0.1:8100/api/distribution/platforms \
+  -H 'Content-Type: application/json' \
+  -d '{"id":"plat-shenghuo","name":"声活FM（模拟）","base_url":"http://127.0.0.1:8101"}'
+
+curl -sS http://127.0.0.1:8100/api/distribution/platforms | python3 -m json.tool
+```
+
+提交换台（首次上线用同一入口，系统按当前实际状态自动判定 `kind`）：
+
+```bash
+curl -sS -X POST http://127.0.0.1:8100/api/distribution/requests \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "id": "DIST-EXAMPLE-001",
+    "show_id": "show-dist-harbor",
+    "territory": "CN",
+    "target_platform_id": "plat-shenghuo",
+    "version_id": "ver-dh-new",
+    "play_deadline_at": "2027-12-05T12:00:00Z",
+    "reason": "独家从云栖听书换到声活FM"
+  }' | python3 -m json.tool
+# 201 新建；同编号同参数重送 → 200 原请求；同编号异参数 → 409 REQUEST_ID_REUSED
+```
+
+查询进度与待核实事项；手动推进/全局推进；普通撤销：
+
+```bash
+curl -sS http://127.0.0.1:8100/api/distribution/requests/DIST-EXAMPLE-001 | python3 -m json.tool
+curl -sS -X POST http://127.0.0.1:8100/api/distribution/requests/DIST-EXAMPLE-001/advance
+curl -sS -X POST http://127.0.0.1:8100/api/distribution/advance
+curl -sS -X POST http://127.0.0.1:8100/api/distribution/requests/DIST-EXAMPLE-001/cancel \
+  -H 'Content-Type: application/json' -d '{"reason":"发行计划调整"}'
+```
+
+模拟平台侧控制（测试/演示充当合作方与故障注入；这些路由只在 mock 进程上）：
+
+```bash
+# 下一条指令：丢弃已执行后的回执响应（已执行但回执丢失）
+curl -sS -X POST http://127.0.0.1:8101/mock/control -H 'Content-Type: application/json' \
+  -d '{"platform_id":"plat-yunting","next_command_fault":"drop_response"}'
+# 下一条指令延迟 500ms 执行（回执延迟）；或平台离线/恢复（指令未执行→重试）
+curl -sS -X POST http://127.0.0.1:8101/mock/control -H 'Content-Type: application/json' \
+  -d '{"platform_id":"plat-shenghuo","next_command_fault":"delay_execution","delay_ms":500}'
+curl -sS -X POST http://127.0.0.1:8101/mock/control -H 'Content-Type: application/json' \
+  -d '{"platform_id":"plat-shenghuo","online":false}'
+curl -sS -X POST http://127.0.0.1:8101/mock/control -H 'Content-Type: application/json' \
+  -d '{"platform_id":"plat-shenghuo","online":true}'
+# 平台独立提交实际可播状态（上架确认的最后一步）
+curl -sS -X POST http://127.0.0.1:8101/mock/platforms/plat-shenghuo/listings/playable \
+  -H 'Content-Type: application/json' \
+  -d '{"listing_key":"show-dist-harbor::CN","playable":true,"note":"媒体管线开播"}'
+# 查合作方实际状态/聚合独家视图/指令回执
+curl -sS 'http://127.0.0.1:8101/mock/aggregate?show_id=show-dist-harbor&territory=CN'
+curl -sS http://127.0.0.1:8101/mock/platforms/plat-yunting/commands/CMD-DIST-EXAMPLE-001-DELIST-A1
+```
+
+附立即停止裁定（原有撤销接口；响应内带 `distribution_ruling` 追踪案）：
+
+```bash
+curl -sS -X POST http://127.0.0.1:8100/api/licenses/lic-dr-old/revoke \
+  -H 'Content-Type: application/json' \
+  -d '{"reason":"立即停止传播裁定","immediate_stop_ruling":true,
+       "ruling_reference":"RULING-DIST-2026-12-009"}'
+curl -sS http://127.0.0.1:8100/api/distribution/rulings | python3 -m json.tool
+```
+
+### 发行演示种子数据
+
+`radio_rights/distribution_seed.py` 在标准种子中追加三个剧目与三家模拟平台
+（平台端点默认指向 `http://127.0.0.1:8101`，可经登记接口改到临时端口）：
+
+- `show-dist-harbor`《雾港夜航》：两段必选语料；旧版 `ver-dh-old` 用
+  `lic-dh-old-1/2`（CN/HK/TW，云栖/吉雨在播种子）；目标 `ver-dh-new` 用
+  `lic-dh-new-1` + 登记替录许可 `lic-dh-new-2`；另有专属易失许可
+  `lic-dh-fragile-2`/`lic-dh-fragile-a` 与版本 `ver-dh-fragile`/`ver-dh-fragile-a`
+  用于许可失效终止分支。
+- `show-dist-ruling`《潮声裁定》：`lic-dr-old`（CN/HK/TW，附裁定撤销）在
+  R-CN（云栖）、R-HK（吉雨）有实际在播种子，R-TW 用于“结果不明上架”；
+  `lic-dr-new` + `ver-dr-new` 是裁定后仍合规的续接目标。
+- `show-dist-cancel`《午夜调频》：普通撤销与迟到回执防护场景。
+- 模拟平台 `mock_platform.seed_world` 把上述 6 个槽位的 `playable=true` 状态
+  与种子指令写入模拟平台自己的内存状态（独立边界）。
+
 ## 文件结构
 
 ```text
@@ -330,21 +586,35 @@ app.py                         # 可选根入口：python3 app.py
 radio_rights/
   util.py       # ISO/时长解析、地域规范化、时间格式化
   errors.py     # HTTP 领域错误
-  storage.py    # SQLite schema、连接、PRAGMA
+  storage.py    # SQLite schema、连接、PRAGMA（含发行交接 7 张表与槽位部分唯一索引）
   evaluation.py # 片段/权利/叠层/必选区间解释性校验
   service.py    # 订单、事务名额规划、换版、退款、撤销、分账服务封装
   settlement.py # 分账协议、整数分拆分、关账账单与付款清单
-  server.py     # stdlib ThreadingHTTPServer JSON API
-  seed.py       # 多区域演示数据
-  demo.py       # 端到端演示客户端与重启校验
+  distribution_seed.py # 发行交接固定目录：剧目/剪辑版/许可/平台 ID 与种子数据、模拟世界规格
+  distribution.py      # 可恢复发行交接编排：请求状态机、幂等指令/栅栏回执、裁定追踪、HTTP/进程内网关
+  mock_platform.py     # 本地模拟合作平台：独立实际可播状态、指令日志、栅栏、故障注入与 HTTP 服务
+  server.py     # stdlib ThreadingHTTPServer JSON API（订单/分账/发行交接路由）
+  seed.py       # 多区域演示数据（含发行交接目录）
+  demo.py       # 端到端演示客户端与重启校验（收听订单/分账）
+  distribution_demo.py # 发行交接两阶段演示客户端（配合 scripts/distribution_demo.sh）
 tests/
-  test_service.py
-  test_settlement.py
+  test_service.py             # 订单/名额/换版/裁定/退款服务测试
+  test_settlement.py          # 分账/关账测试
+  test_distribution.py        # 发行交接服务层 17 项（进程内模拟平台，全规则+故障+重启）
+  test_distribution_http.py   # 发行交接真实 HTTP 双服务 4 项（含后端重启与故障注入）
 scripts/
-  demo.sh       # 重置、演示、重启、校验
+  demo.sh                  # 原有订单/分账一键演示（重置、演示、重启、32 项校验）
+  distribution_demo.sh     # 发行交接一键演示（模拟平台+后端+重启+97 项断言）
 run.sh          # 启动 API 服务
-data/           # SQLite 数据文件（运行后生成）
+data/           # SQLite 数据文件（运行后生成，*.db 已 gitignore）
 ```
 
 服务默认数据库为 `data/radio_rights.db`；`scripts/demo.sh` 使用独立的
-`data/demo.db`。删除数据库文件并重启即可重新种子化。
+`data/demo.db`，`scripts/distribution_demo.sh` 使用 `data/distribution.db`。
+删除数据库文件并重启即可重新种子化。
+
+运行全部测试（44 项，含并发名额与真实 HTTP 发行交接）：
+
+```bash
+python3 -m unittest discover -s tests -v
+```

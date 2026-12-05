@@ -73,7 +73,10 @@ class RadioHandler(BaseHTTPRequestHandler):
                                       "docs": "See README.md and radio_rights/demo.py",
                                       "key_endpoints": ["/api/health", "/api/catalog",
                                                         "/api/versions/preview", "/api/orders",
-                                                        "/api/settlements"]})
+                                                        "/api/settlements",
+                                                        "/api/distribution/requests",
+                                                        "/api/distribution/platforms",
+                                                        "/api/distribution/rulings"]})
             elif path == "/api/health":
                 self._send_json(200, self.service.health())
             elif path == "/api/catalog":
@@ -120,6 +123,19 @@ class RadioHandler(BaseHTTPRequestHandler):
             elif path.startswith("/api/settlements/"):
                 bill_id = path.split("/")[3]
                 self._send_json(200, self.service.get_settlement_bill(bill_id))
+            elif path == "/api/distribution/platforms":
+                live = query.get("live", "1") not in ("0", "false", "False")
+                self._send_json(200, self.service.distribution.list_platforms(live=live))
+            elif path == "/api/distribution/requests":
+                self._send_json(200, self.service.distribution.list_requests())
+            elif path.startswith("/api/distribution/requests/"):
+                request_id = path.split("/")[4]
+                self._send_json(200, self.service.distribution.get_request(request_id))
+            elif path == "/api/distribution/rulings":
+                self._send_json(200, self.service.distribution.list_rulings())
+            elif path.startswith("/api/distribution/rulings/"):
+                ruling_id = path.split("/")[4]
+                self._send_json(200, self.service.distribution.get_ruling(ruling_id))
             else:
                 raise ApiError(404, "NOT_FOUND", f"unknown route {path}")
         except ApiError as exc:
@@ -181,7 +197,35 @@ class RadioHandler(BaseHTTPRequestHandler):
             elif path.startswith("/api/licenses/") and path.endswith("/revoke"):
                 license_id = path.split("/")[3]
                 result = self.service.revoke_license(license_id, body)
+                if result.get("license", {}).get("immediate_stop_ruling"):
+                    # 撤销事务已提交；发行裁定追踪在独立状态边界上建立并推进，
+                    # 合作方已执行的操作不会因任何回滚而撤销。
+                    ruling = self.service.distribution.register_ruling_from_revocation(
+                        license_id, body, result["license"])
+                    result["distribution_ruling"] = self.service.distribution.advance_ruling(ruling["id"])
                 self._send_json(200, result)
+            elif path == "/api/distribution/platforms":
+                platform = self.service.distribution.register_platform(body)
+                self._send_json(201, platform)
+            elif path == "/api/distribution/requests":
+                request, created = self.service.distribution.submit_request(body)
+                self._send_json(201 if created else 200, request)
+            elif path == "/api/distribution/advance":
+                self._send_json(200, self.service.distribution.advance_all())
+            elif path == "/api/distribution/receipts":
+                self._send_json(200, self.service.distribution.ingest_receipt(body))
+            elif path == "/api/distribution/rulings":
+                ruling = self.service.distribution.register_ruling(body)
+                self._send_json(201, ruling)
+            elif path.startswith("/api/distribution/requests/") and path.endswith("/advance"):
+                request_id = path.split("/")[4]
+                self._send_json(200, self.service.distribution.advance_request(request_id))
+            elif path.startswith("/api/distribution/requests/") and path.endswith("/cancel"):
+                request_id = path.split("/")[4]
+                self._send_json(200, self.service.distribution.cancel_request(request_id, body))
+            elif path.startswith("/api/distribution/rulings/") and path.endswith("/advance"):
+                ruling_id = path.split("/")[4]
+                self._send_json(200, self.service.distribution.advance_ruling(ruling_id))
             else:
                 raise ApiError(404, "NOT_FOUND", f"unknown route {path}")
         except ApiError as exc:
