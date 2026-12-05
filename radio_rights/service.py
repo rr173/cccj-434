@@ -89,6 +89,7 @@ class RadioService:
     def __init__(self, db_path: str | Path):
         self.db_path = str(db_path)
         self._distribution = None
+        self._merge = None
 
     @property
     def distribution(self):
@@ -97,6 +98,14 @@ class RadioService:
             from .distribution import DistributionService
             self._distribution = DistributionService(self.db_path)
         return self._distribution
+
+    @property
+    def merge(self):
+        """并行剪辑合稿工作区服务（懒加载，复用同一 SQLite 数据库）。"""
+        if self._merge is None:
+            from .merge import MergeService
+            self._merge = MergeService(self.db_path)
+        return self._merge
 
     def conn(self):
         return connect(self.db_path)
@@ -789,6 +798,55 @@ class RadioService:
             return settlement.get_bill(conn, bill_id)
         finally:
             conn.close()
+
+    # ---------- merge workspace ----------
+
+    def list_merge_workspaces(self, show_id: str | None = None) -> list[dict[str, Any]]:
+        return self.merge.list_workspaces(show_id)
+
+    def create_merge_workspace(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.merge.create_workspace(payload)
+
+    def get_merge_workspace(self, workspace_id: str) -> dict[str, Any]:
+        return self.merge.get_workspace(workspace_id)
+
+    def list_merge_drafts(self, workspace_id: str) -> list[dict[str, Any]]:
+        return self.merge.list_drafts(workspace_id)
+
+    def get_merge_draft(self, workspace_id: str, ref: str | None = None) -> dict[str, Any]:
+        return self.merge.get_draft(workspace_id, ref)
+
+    def list_merge_proposals(self, workspace_id: str) -> list[dict[str, Any]]:
+        return self.merge.list_proposals(workspace_id)
+
+    def submit_merge_proposal(self, workspace_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.merge.submit_proposal(workspace_id, payload)
+
+    def get_merge_proposal(self, workspace_id: str, proposal_id: str) -> dict[str, Any]:
+        return self.merge.get_proposal(workspace_id, proposal_id)
+
+    def approve_merge_proposal(self, workspace_id: str, proposal_id: str,
+                               payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        return self.merge.approve_proposal(workspace_id, proposal_id, payload or {})
+
+    def withdraw_merge_proposal(self, workspace_id: str, proposal_id: str,
+                                payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        return self.merge.withdraw_proposal(workspace_id, proposal_id, payload or {})
+
+    def merge_proposal(self, workspace_id: str, proposal_id: str) -> dict[str, Any]:
+        return self.merge.merge_proposal(workspace_id, proposal_id)
+
+    def merge_delivery_status(self, workspace_id: str) -> dict[str, Any]:
+        return self.merge.get_delivery_status(workspace_id)
+
+    def plan_merge_delivery(self, workspace_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.merge.plan_delivery(workspace_id, payload)
+
+    def deliver_merge_workspace(self, workspace_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.merge.deliver(workspace_id, payload)
+
+    def list_merge_deliveries(self, workspace_id: str) -> list[dict[str, Any]]:
+        return self.merge.list_deliveries(workspace_id)
 
 
 def json_dumps(value: Any) -> str:

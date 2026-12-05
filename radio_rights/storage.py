@@ -333,6 +333,157 @@ CREATE TABLE IF NOT EXISTS distribution_events (
     detail_json TEXT NOT NULL DEFAULT '{}'
 );
 
+-- ---------- 并行剪辑合稿工作区 ----------
+-- 工作区从一份现有剪辑版开始；稿件是带连续毫秒时间轴的不可变快照。
+-- piece_id + piece_offset_* 标记「内容身份」：拆分只改变偏移，挪动只改变时间轴位置，
+-- 后续提案据此识别「原有内容是否已被换掉/删除」。
+
+CREATE TABLE IF NOT EXISTS merge_workspaces (
+    id TEXT PRIMARY KEY,
+    show_id TEXT NOT NULL REFERENCES shows(id),
+    base_version_id TEXT NOT NULL REFERENCES versions(id),
+    title TEXT NOT NULL DEFAULT '',
+    created_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS merge_drafts (
+    id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL REFERENCES merge_workspaces(id) ON DELETE CASCADE,
+    version_no INTEGER NOT NULL,
+    parent_draft_id TEXT REFERENCES merge_drafts(id),
+    kind TEXT NOT NULL CHECK(kind IN ('base', 'merge', 'delivery')),
+    source_proposal_id TEXT REFERENCES merge_proposals(id),
+    created_at_ms INTEGER NOT NULL,
+    UNIQUE(workspace_id, version_no)
+);
+
+-- 每行是一层「内容片段」（piece）。落在成品时间轴 [timeline_start_ms, timeline_end_ms)，
+-- 从源录音 [source_start_ms, source_end_ms) 取用；两者等长。
+CREATE TABLE IF NOT EXISTS merge_draft_pieces (
+    id TEXT PRIMARY KEY,
+    draft_id TEXT NOT NULL REFERENCES merge_drafts(id) ON DELETE CASCADE,
+    segment_key TEXT NOT NULL,
+    segment_position INTEGER NOT NULL,
+    layer INTEGER NOT NULL DEFAULT 0,
+    attribution TEXT NOT NULL DEFAULT '',
+    clip_id TEXT NOT NULL REFERENCES clips(id),
+    piece_id TEXT NOT NULL,
+    piece_offset_start_ms INTEGER NOT NULL,
+    piece_offset_end_ms INTEGER NOT NULL,
+    timeline_start_ms INTEGER NOT NULL,
+    timeline_end_ms INTEGER NOT NULL,
+    source_start_ms INTEGER NOT NULL,
+    source_end_ms INTEGER NOT NULL,
+    origin_proposal_id TEXT,
+    UNIQUE(draft_id, piece_id, timeline_start_ms),
+    CHECK(timeline_end_ms > timeline_start_ms),
+    CHECK(source_end_ms > source_start_ms)
+);
+
+CREATE TABLE IF NOT EXISTS merge_proposals (
+    id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL REFERENCES merge_workspaces(id) ON DELETE CASCADE,
+    base_draft_id TEXT NOT NULL REFERENCES merge_drafts(id),
+    title TEXT NOT NULL DEFAULT '',
+    note TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'submitted',
+    created_at_ms INTEGER NOT NULL,
+    merged_at_ms INTEGER,
+    merged_draft_id TEXT REFERENCES merge_drafts(id),
+    delivered_at_ms INTEGER,
+    delivered_version_id TEXT REFERENCES versions(id),
+    payload_hash TEXT NOT NULL DEFAULT '',
+    conflict_json TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE TABLE IF NOT EXISTS merge_proposal_ranges (
+    id TEXT PRIMARY KEY,
+    proposal_id TEXT NOT NULL REFERENCES merge_proposals(id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL,
+    start_ms INTEGER NOT NULL,
+    end_ms INTEGER NOT NULL,
+    action TEXT NOT NULL CHECK(action IN ('replace', 'delete')),
+    attribution TEXT NOT NULL DEFAULT '',
+    target_segment_key TEXT,
+    UNIQUE(proposal_id, seq),
+    CHECK(start_ms >= 0 AND end_ms > start_ms)
+);
+
+CREATE TABLE IF NOT EXISTS merge_proposal_range_pieces (
+    id TEXT PRIMARY KEY,
+    range_id TEXT NOT NULL REFERENCES merge_proposal_ranges(id) ON DELETE CASCADE,
+    layer INTEGER NOT NULL DEFAULT 0,
+    clip_id TEXT NOT NULL REFERENCES clips(id),
+    source_start_ms INTEGER NOT NULL,
+    source_end_ms INTEGER NOT NULL,
+    CHECK(source_end_ms > source_start_ms)
+);
+
+CREATE TABLE IF NOT EXISTS merge_approvals (
+    id TEXT PRIMARY KEY,
+    proposal_id TEXT NOT NULL REFERENCES merge_proposals(id) ON DELETE CASCADE,
+    reviewer TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('approved', 'withdrawn')),
+    decided_at_ms INTEGER NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    UNIQUE(proposal_id, reviewer)
+);
+
+CREATE TABLE IF NOT EXISTS merge_approval_events (
+    id TEXT PRIMARY KEY,
+    proposal_id TEXT NOT NULL REFERENCES merge_proposals(id) ON DELETE CASCADE,
+    reviewer TEXT NOT NULL,
+    state TEXT NOT NULL,
+    at_ms INTEGER NOT NULL,
+    note TEXT NOT NULL DEFAULT ''
+);
+
+-- 记录每次合稿真正写入的切分/替换，用于标识提案具体贡献的 piece。
+CREATE TABLE IF NOT EXISTS merge_insertions (
+    id TEXT PRIMARY KEY,
+    proposal_id TEXT NOT NULL REFERENCES merge_proposals(id) ON DELETE CASCADE,
+    draft_id TEXT NOT NULL REFERENCES merge_drafts(id) ON DELETE CASCADE,
+    piece_id TEXT NOT NULL
+);
+
+-- 记录合稿时被换掉/删掉的原有内容身份，用于指出冲突的相关提案。
+CREATE TABLE IF NOT EXISTS merge_removals (
+    id TEXT PRIMARY KEY,
+    proposal_id TEXT NOT NULL REFERENCES merge_proposals(id) ON DELETE CASCADE,
+    draft_id TEXT NOT NULL REFERENCES merge_drafts(id) ON DELETE CASCADE,
+    piece_id TEXT NOT NULL,
+    clip_id TEXT NOT NULL,
+    source_origin_ms INTEGER NOT NULL,
+    offset_start_ms INTEGER NOT NULL,
+    offset_end_ms INTEGER NOT NULL,
+    base_timeline_start_ms INTEGER NOT NULL,
+    base_timeline_end_ms INTEGER NOT NULL,
+    action TEXT NOT NULL CHECK(action IN ('replaced', 'deleted', 'split'))
+);
+
+-- 记录每次交付：冻结的当前稿、地区、授权截止、当时的签核快照与生成的成品版本。
+CREATE TABLE IF NOT EXISTS merge_deliveries (
+    id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL REFERENCES merge_workspaces(id) ON DELETE CASCADE,
+    draft_id TEXT NOT NULL REFERENCES merge_drafts(id),
+    territory TEXT NOT NULL,
+    rights_deadline_ms INTEGER NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    version_id TEXT NOT NULL REFERENCES versions(id),
+    signoff_json TEXT NOT NULL DEFAULT '[]',
+    delivery_no INTEGER NOT NULL,
+    UNIQUE(workspace_id, delivery_no)
+);
+
+CREATE INDEX IF NOT EXISTS idx_merge_ws_show ON merge_workspaces(show_id, created_at_ms);
+CREATE INDEX IF NOT EXISTS idx_merge_drafts_ws ON merge_drafts(workspace_id, version_no);
+CREATE INDEX IF NOT EXISTS idx_merge_pieces_draft ON merge_draft_pieces(draft_id, segment_position, layer);
+CREATE INDEX IF NOT EXISTS idx_merge_pieces_piece ON merge_draft_pieces(piece_id);
+CREATE INDEX IF NOT EXISTS idx_merge_proposals_ws ON merge_proposals(workspace_id, created_at_ms);
+CREATE INDEX IF NOT EXISTS idx_merge_ranges_prop ON merge_proposal_ranges(proposal_id, seq);
+CREATE INDEX IF NOT EXISTS idx_merge_approvals_prop ON merge_approvals(proposal_id, state);
+CREATE INDEX IF NOT EXISTS idx_merge_insert_prop ON merge_insertions(proposal_id);
+
 CREATE INDEX IF NOT EXISTS idx_slots_license_state ON order_license_slots(license_id, state);
 CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status, committed_expires_at_ms);
 CREATE INDEX IF NOT EXISTS idx_segments_version ON version_segments(version_id, position);

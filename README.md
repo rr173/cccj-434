@@ -579,6 +579,144 @@ curl -sS http://127.0.0.1:8100/api/distribution/rulings | python3 -m json.tool
 - 模拟平台 `mock_platform.seed_world` 把上述 6 个槽位的 `playable=true` 状态
   与种子指令写入模拟平台自己的内存状态（独立边界）。
 
+## 并行剪辑合稿工作区
+
+同一部广播剧常由多名剪辑师并行校订。本工作区让制作组收集基于旧稿的改稿提案，
+把互不冲突的提案合并成一份可交付的新剪辑版，而无需音频编解码（只处理已登记录音片段
+和剪辑元数据）。
+
+### 一键演示与可复跑测试
+
+```bash
+cd /workspace
+./scripts/merge_demo.sh        # 启动独立端口 + 真实 HTTP 全流程（含并发合稿）
+python3 -m unittest tests.test_merge -v        # 28 项服务层规则测试
+python3 -m unittest tests.test_merge_http -v   # 2 项真实 HTTP E2E（含现有下单接口）
+python3 -m unittest discover -s tests -v       # 全部 74 项
+```
+
+`scripts/merge_demo.sh` 会用 `data/merge.db` 起一个 HTTP 服务、逐条调用下列接口并打印
+断言结果；脚本是幂等的，可反复运行（默认 `--reset` 重置数据库，可用 `--db` / `--port`
+覆盖）。
+
+### 领域规则
+
+- **时间轴**：工作区从一份现有剪辑版（`base_version_id`）开始，生成第 1 稿。时间轴从
+  **0 毫秒**开始、连续无空隙。每段可有多层；每层的源区间与所在成品段**等长**（播放速度
+  不变）。稿件不可变，按 `version_no`（1、2、3……）查询。
+- **提案**：提交后内容固定（同一 `id` 重送同内容幂等、异内容 400）。提案包含
+  `base_draft`（出发稿件的稿号或稿件 ID）和一组**互不重叠**的成品时间区间
+  `[start_ms, end_ms)`（含起点、不含终点）；相邻端点不算重叠。每个区间可：
+  - `replace`：换入带署名的多层 `pieces`（每层 `clip_id` + `source_start_ms`/`source_end_ms`，
+    层间等长，范围须在 clip 内；换入时长可与原区间不同）；
+  - `delete`：删去该区间。
+- **切开段**：区间落在段内时，切开一段，各层保留部分的源起止按各自的源偏移切齐，
+  原署名随保留部分迁移（拆分不改变内容身份，仅裁剪偏移）。
+- **合稿**：只有当前**已签核**的提案能合入，且每份提案最多合入一次（重复合入 400）。
+  合稿后的时间轴仍连续，且**至少保留一段**（删空则 400）。
+- **冲突**：旧稿提案要动的原有内容若在出发稿之后已被其它已合入提案换掉或删掉，则
+  指出**冲突区间**与**相关提案编号**，**整份提案都不合入**（返回 409，提案置
+  `conflicted`）。即使后来又把相同录音加了回来，仍算冲突。相邻区间不算冲突。
+  出发稿之后的改动若只让这些原有内容**挪了位置**，合稿会在**当前位置**处理它们。
+- **并发**：合稿使用 `BEGIN IMMEDIATE` 串行化。互不冲突的并发提案都会成功（各生成
+  一稿），彼此冲突的并发提案只有一份成功、另一份返回冲突。
+- **签核**：审片员按提案编号 `approve` / `withdraw`。撤回不回滚已合入的剪辑。
+- **交付**：指定**预期当前稿**、地区和授权截止。拒绝条件：
+  - 预期稿已过时（`STALE_DRAFT`）；或
+  - 当前稿内仍保留的换入素材，其**来源提案的签核已撤回**（`DELIVERY_BLOCKED`，详情
+    `missing_signoffs` 指出缺哪份签核）；或
+  - 现有剪辑合规校验未通过（`DELIVERY_COMPLIANCE_FAILED`，422，沿用
+    `evaluation.evaluate_payload`）。
+  素材仅因前面增删而**挪动**时仍沿用原提案签核；某提案换入的素材被后续已签核改稿
+  **全部替掉或删掉**后，该提案签核不再影响交付。工作区初始素材无需补签。
+  成功交付返回**新成品版本编号**，可直接供现有下单（`POST /api/orders`）与发行接口使用。
+  历次已交付成品保持原样，原订单与发行照常运行。
+- **交付并发的完整性**：交付在单个 `BEGIN IMMEDIATE` 事务内复核预期稿、签核与合规并
+  写入成品，因此与合稿/签核变更并发时，结果对应某一完整状态。
+
+### 接口说明
+
+所有请求/响应均为 JSON；错误格式同其它接口
+`{"error":{"code":"...","message":"...","details":{...}}}`。
+
+```text
+POST /api/merge/workspaces
+    创建合稿工作区并发第 1 稿。
+    Body: {"show_id":"show-night-corridor","base_version_id":"ver-nc-original",
+           "id":"WS-01"(可选), "title":"…"(可选)}
+    返回 201：{"id","show_id","base_version_id","current_draft_id",
+              "current_version_no":1,"draft_count",...}
+
+GET  /api/merge/workspaces                  # ?show_id=… 过滤
+GET  /api/merge/workspaces/{ws}             # 工作区详情（含当前稿号/计数）
+
+GET  /api/merge/workspaces/{ws}/drafts      # 历次稿件（按 version_no）
+GET  /api/merge/workspaces/{ws}/drafts/{n}  # 按稿号 n 或稿件 ID 查稿；n=current
+    # 稿件详情含连续时间轴、每段 attribution、每段 pieces（clip/源区间/origin_proposal_id）
+
+POST /api/merge/workspaces/{ws}/proposals
+    Body: {"id":"P-01"(可选),"base_draft":1,"title":"…","note":"…",
+           "ranges":[
+             {"start_ms":120000,"end_ms":190000,"action":"replace",
+              "attribution":"署名：回声实验室；登记号 REG-…",
+              "pieces":[{"clip_id":"clip-nc-repl-talk2",
+                         "source_start_ms":0,"source_end_ms":70000}]},
+             {"start_ms":45000,"end_ms":120000,"action":"delete"}]}
+    返回 201 完整提案（内容固定）。
+
+GET  /api/merge/workspaces/{ws}/proposals
+GET  /api/merge/workspaces/{ws}/proposals/{pid}
+POST /api/merge/workspaces/{ws}/proposals/{pid}/approve   Body:{"reviewer":"审片员"}
+POST /api/merge/workspaces/{ws}/proposals/{pid}/withdraw  Body:{"reviewer":"审片员"}
+POST /api/merge/workspaces/{ws}/proposals/{pid}/merge
+    返回 200：{"proposal":…,"draft":{新稿件详情}}；409 MERGE_CONFLICT / MERGE_SIGNOFF_REQUIRED
+
+GET  /api/merge/workspaces/{ws}/delivery-status
+    # 每段来自哪些提案（provenance）、当前是否可交付、缺哪份签核（missing_signoffs）
+POST /api/merge/workspaces/{ws}/delivery-plan
+    # 只预检：Body 同 deliver；返回签核快照与合规报告
+POST /api/merge/workspaces/{ws}/deliver
+    Body: {"expected_draft":2,"territory":"CN",
+           "rights_deadline":"2027-12-04T12:00:00Z"(或 rights_deadline_ms),
+           "title":"…"(可选),"version_id":"…"(可选)}
+    返回 201：{"delivery":{"version_id","delivery_no","signoffs",...},"version":{完整成品}}
+    拒绝：409 STALE_DRAFT / DELIVERY_BLOCKED；422 DELIVERY_COMPLIANCE_FAILED
+
+GET  /api/merge/workspaces/{ws}/deliveries  # 历次交付（冻结的成品版本号）
+```
+
+最小的 `curl` 流程：
+
+```bash
+WS=http://127.0.0.1:8000/api/merge/workspaces
+curl -sS -X POST $WS -H 'Content-Type: application/json' \
+  -d '{"id":"WS-01","show_id":"show-night-corridor","base_version_id":"ver-nc-original"}'
+
+curl -sS -X POST $WS/WS-01/proposals -H 'Content-Type: application/json' -d '{
+  "id":"P-01","base_draft":1,
+  "ranges":[{"start_ms":120000,"end_ms":190000,"action":"replace",
+    "attribution":"第二轮替录；登记号 REG-REPL-NC-S2R2-001；署名：回声实验室；出演：何听。",
+    "pieces":[{"clip_id":"clip-nc-repl-talk2","source_start_ms":0,"source_end_ms":70000}]}]}'
+
+curl -sS -X POST $WS/WS-01/proposals/P-01/approve \
+  -H 'Content-Type: application/json' -d '{"reviewer":"审片员-甲"}'
+curl -sS -X POST $WS/WS-01/proposals/P-01/merge
+curl -sS $WS/WS-01/delivery-status
+curl -sS -X POST $WS/WS-01/deliver -H 'Content-Type: application/json' -d '{
+  "expected_draft":2,"territory":"CN","rights_deadline":"2027-12-04T12:00:00Z"}'
+```
+
+### 合稿演示种子与文件
+
+- 新建文件 `radio_rights/merge.py`（工作区、提案、签核、合稿引擎与交付）
+- `storage.py` 新增 10 张表：`merge_workspaces`、`merge_drafts`、`merge_draft_pieces`、
+  `merge_proposals`、`merge_proposal_ranges`、`merge_proposal_range_pieces`、
+  `merge_approvals`、`merge_approval_events`、`merge_insertions`、`merge_removals`、
+  `merge_deliveries`
+- `server.py` 新增上述 `/api/merge/...` 路由；`service.py` 以懒加载包装
+  `RadioService.merge`
+- `scripts/merge_demo.sh`、`tests/test_merge.py`、`tests/test_merge_http.py`
+
 ## 文件结构
 
 ```text

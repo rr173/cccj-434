@@ -74,6 +74,7 @@ class RadioHandler(BaseHTTPRequestHandler):
                                       "key_endpoints": ["/api/health", "/api/catalog",
                                                         "/api/versions/preview", "/api/orders",
                                                         "/api/settlements",
+                                                        "/api/merge/workspaces",
                                                         "/api/distribution/requests",
                                                         "/api/distribution/platforms",
                                                         "/api/distribution/rulings"]})
@@ -136,6 +137,27 @@ class RadioHandler(BaseHTTPRequestHandler):
             elif path.startswith("/api/distribution/rulings/"):
                 ruling_id = path.split("/")[4]
                 self._send_json(200, self.service.distribution.get_ruling(ruling_id))
+            elif path == "/api/merge/workspaces":
+                self._send_json(200, {"workspaces": self.service.list_merge_workspaces(query.get("show_id"))})
+            elif path.startswith("/api/merge/workspaces/"):
+                workspace_id = path.split("/")[4]
+                rest = path.split("/")[5:]
+                if not rest:
+                    self._send_json(200, self.service.get_merge_workspace(workspace_id))
+                elif rest == ["drafts"]:
+                    self._send_json(200, {"drafts": self.service.list_merge_drafts(workspace_id)})
+                elif rest[0] == "drafts" and len(rest) == 2:
+                    self._send_json(200, self.service.get_merge_draft(workspace_id, rest[1]))
+                elif rest == ["proposals"]:
+                    self._send_json(200, {"proposals": self.service.list_merge_proposals(workspace_id)})
+                elif rest[0] == "proposals" and len(rest) == 2:
+                    self._send_json(200, self.service.get_merge_proposal(workspace_id, rest[1]))
+                elif rest == ["deliveries"]:
+                    self._send_json(200, {"deliveries": self.service.list_merge_deliveries(workspace_id)})
+                elif rest == ["delivery-status"]:
+                    self._send_json(200, self.service.merge_delivery_status(workspace_id))
+                else:
+                    raise ApiError(404, "NOT_FOUND", f"unknown route {path}")
             else:
                 raise ApiError(404, "NOT_FOUND", f"unknown route {path}")
         except ApiError as exc:
@@ -226,6 +248,26 @@ class RadioHandler(BaseHTTPRequestHandler):
             elif path.startswith("/api/distribution/rulings/") and path.endswith("/advance"):
                 ruling_id = path.split("/")[4]
                 self._send_json(200, self.service.distribution.advance_ruling(ruling_id))
+            elif path == "/api/merge/workspaces":
+                self._send_json(201, self.service.create_merge_workspace(body))
+            elif path.startswith("/api/merge/workspaces/"):
+                parts = path.split("/")
+                workspace_id = parts[4]
+                rest = parts[5:]
+                if rest == ["proposals"]:
+                    self._send_json(201, self.service.submit_merge_proposal(workspace_id, body))
+                elif rest == ["delivery-plan"]:
+                    self._send_json(200, self.service.plan_merge_delivery(workspace_id, body))
+                elif rest == ["deliver"]:
+                    self._send_json(201, self.service.deliver_merge_workspace(workspace_id, body))
+                elif rest[0] == "proposals" and len(rest) == 3 and rest[2] == "approve":
+                    self._send_json(200, self.service.approve_merge_proposal(workspace_id, rest[1], body))
+                elif rest[0] == "proposals" and len(rest) == 3 and rest[2] == "withdraw":
+                    self._send_json(200, self.service.withdraw_merge_proposal(workspace_id, rest[1], body))
+                elif rest[0] == "proposals" and len(rest) == 3 and rest[2] == "merge":
+                    self._send_json(200, self.service.merge_proposal(workspace_id, rest[1]))
+                else:
+                    raise ApiError(404, "NOT_FOUND", f"unknown route {path}")
             else:
                 raise ApiError(404, "NOT_FOUND", f"unknown route {path}")
         except ApiError as exc:
